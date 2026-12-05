@@ -15,13 +15,18 @@ Remote control (for the drone / simulator), UDP on localhost by default:
   b"LANE 2"   go to lane index 2 (0 = leftmost)
   Test it with:  echo -n L | nc -u -w0 127.0.0.1 5005
 
+Ground truth for scoring a detector (one CSV row per frame):
+  python lane_game.py --lanes 3 --speed 250 --log truth.csv
+
 Run:  source .venv/bin/activate
      python lane_game.py --lanes 3 --speed 250
 """
 import argparse
+import csv
 import os
 import random
 import socket
+import time
 
 import pygame
 
@@ -43,6 +48,9 @@ MAX_DT = 0.05                # clamp frame time (s) so hitches don't cause jumps
 RESTART_DELAY_MS = 1200      # auto-restart delay after a crash
 
 ROOT_FILEPATH = os.path.dirname(os.path.abspath(__file__))
+
+LOG_COLUMNS = ["frame", "t", "epoch", "alive", "player_lane", "speed", "score",
+               "n_cars", "occupied_lanes", "free_lanes", "safe_lane", "next_row_y_frac"]
 
 
 class Game:
@@ -68,6 +76,16 @@ class Game:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((args.host, args.port))
         self.sock.setblocking(False)
+
+        # Ground-truth log (line-buffered so nothing is lost if the game is killed).
+        self.frame = 0
+        self.t0 = time.perf_counter()
+        self.log_file = None
+        self.log = None
+        if args.log:
+            self.log_file = open(args.log, "w", newline="", buffering=1)
+            self.log = csv.writer(self.log_file)
+            self.log.writerow(LOG_COLUMNS)
 
         self.reset()
 
@@ -126,6 +144,7 @@ class Game:
         self.lane = self.n // 2               # target lane
         self.px = self.lane_x(self.lane)      # smoothed x of the player
         self.cars = []                        # list of [center_x, top_y] (floats)
+        self.rows = []                        # ground truth: {"top", "safe", "occupied"}
         self.distance = 0.0
         self.since_row = self.row_gap         # spawn the first row immediately
         self.safe_lane = self.lane
@@ -192,9 +211,13 @@ class Game:
         if not options or random.random() < self.args.repeat:   # small chance to stay put
             options = [self.safe_lane]
         self.safe_lane = random.choice(options)
+        occupied = []
         for lane in range(self.n):
             if lane != self.safe_lane and random.random() < self.args.density:
                 self.cars.append([self.lane_x(lane), float(-self.car_h)])
+                occupied.append(lane)
+        self.rows.append({"top": float(-self.car_h), "safe": self.safe_lane,
+                          "occupied": occupied})
 
     def update(self, dt):
         if not self.alive:
@@ -211,6 +234,9 @@ class Game:
         for c in self.cars:
             c[1] += step
         self.cars = [c for c in self.cars if c[1] < H]
+        for r in self.rows:
+            r["top"] += step
+        self.rows = [r for r in self.rows if r["top"] < H]
 
         # Smooth lane change so the motion is visible to the drone/camera.
         target = self.lane_x(self.lane)
@@ -226,6 +252,40 @@ class Game:
 
     def score(self):
         return int(self.distance / 100)
+
+    # ------------------------------------------------------- ground truth ----
+    def truth(self):
+        """Next row ahead of the player, defined the same way the detector does.
+
+        "Ahead" = the row's car centers are at or above the player line. Rows
+        with no cars are invisible to a camera, so they are skipped. Returns
+        (row, free_lanes), or (None, all lanes) if no row is ahead.
+        """
+        # Rows still mostly above the top edge (top < -car_h/2) aren't visible yet.
+        ahead = [r for r in self.rows
+                 if r["occupied"] and r["top"] >= -self.car_h / 2
+                 and r["top"] + self.car_h / 2 <= self.player_y]
+        if not ahead:
+            return None, list(range(self.n))
+        row = max(ahead, key=lambda r: r["top"])
+        free = [l for l in range(self.n) if l not in row["occupied"]]
+        return row, free
+
+    def log_frame(self):
+        if not self.log:
+            return
+        row, free = self.truth()
+        if row:
+            occupied = " ".join(map(str, row["occupied"]))
+            safe = row["safe"]
+            y_frac = f"{(row['top'] + self.car_h / 2) / H:.4f}"
+        else:
+            occupied, safe, y_frac = "", "", ""
+        self.log.writerow([
+            self.frame, f"{time.perf_counter() - self.t0:.4f}", f"{time.time():.4f}",
+            int(self.alive), self.lane, f"{self.speed:.1f}", self.score(),
+            len(self.cars), occupied, " ".join(map(str, free)), safe, y_frac,
+        ])
 
     # -------------------------------------------------------------- draw ----
     def draw_car(self, cx, top):
@@ -315,16 +375,22 @@ class Game:
 
     def run(self):
         running = True
-        while running:
-            dt = min(self.clock.tick(60) / 1000.0, MAX_DT)
-            running = self.handle_events()
-            # Auto-restart so a drone demo never needs a keyboard (non-blocking).
-            if (not self.alive and self.args.auto_restart
-                    and pygame.time.get_ticks() - self.dead_at >= RESTART_DELAY_MS):
-                self.reset()
-            self.update(dt)
-            self.draw()
-        pygame.quit()
+        try:
+            while running:
+                dt = min(self.clock.tick(60) / 1000.0, MAX_DT)
+                running = self.handle_events()
+                # Auto-restart so a drone demo never needs a keyboard (non-blocking).
+                if (not self.alive and self.args.auto_restart
+                        and pygame.time.get_ticks() - self.dead_at >= RESTART_DELAY_MS):
+                    self.reset()
+                self.update(dt)
+                self.log_frame()
+                self.draw()
+                self.frame += 1
+        finally:
+            if self.log_file:
+                self.log_file.close()
+            pygame.quit()
 
 
 def main():
@@ -343,6 +409,7 @@ def main():
     p.add_argument("--repeat", type=float, default=0.1, help="chance the safe lane stays the same")
     p.add_argument("--scale", type=float, default=1.25, help="windowed size multiplier (1.0 = 480x800)")
     p.add_argument("--font", default=os.path.join(ROOT_FILEPATH, "Pomidor.otf"), help="path to the UI font (.otf/.ttf)")
+    p.add_argument("--log", help="write per-frame ground truth (next row's occupied/free lanes) to this CSV")
     Game(p.parse_args()).run()
 
 

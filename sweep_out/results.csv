@@ -1,0 +1,3 @@
+label,offset_s,frames,strict_pct,tolerant_pct,false_free_pct,missed_free_pct,safe_found_pct
+washout_240,4.495,3876,98.5,99.7,0.0,0.2,100.0
+drone_like,4.500,3876,98.4,99.7,0.1,0.2,99.9
