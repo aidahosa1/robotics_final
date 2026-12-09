@@ -6,7 +6,7 @@ Controls:
   LEFT / RIGHT or A / D   move one lane
   R or SPACE              restart after crashing
   F                       toggle fullscreen (use this on the projector)
-  H                       hide/show the on-screen player marker
+  H                       hide/show the on-screen drone marker
   ESC                     quit
 
 Remote control (for the drone / simulator), UDP on localhost by default:
@@ -17,6 +17,13 @@ Remote control (for the drone / simulator), UDP on localhost by default:
 
 Ground truth for scoring a detector (one CSV row per frame):
   python lane_game.py --lanes 3 --speed 250 --log truth.csv
+
+Screen shape (default matches a 1.8 m wide x 1.0 m tall projector screen):
+  python lane_game.py --screen-size 1.8 1.0
+  python lane_game.py --screen-size 0.6 1.0     # old portrait 480x800 layout
+
+Constant speed (no ramp-up):
+  python lane_game.py --speed 250 --constant-speed
 
 Run:  source .venv/bin/activate
      python lane_game.py --lanes 3 --speed 250
@@ -31,18 +38,26 @@ import time
 import pygame
 
 # ------------------------------------------------------------------ look ----
-W, H = 480, 800  # logical game space
+# Logical game space. H is fixed; W is set in main() from --screen-size so the
+# game has the same aspect ratio as the physical projector screen.
+H = 800
+W = round(H * 1.8)
 ROAD_COLOR = (30, 32, 44)
 LINE_COLOR = (244, 238, 226)
-CAR_COLOR = (250, 92, 75) 
-PLAYER_COLOR = (255, 195, 77)     
-PLAYER_LIGHT_COLOR = (255, 223, 161) 
-PLAYER_DARK_COLOR = (217, 151, 20) 
+CAR_COLOR = (250, 92, 75)
+PLAYER_COLOR = (255, 195, 77)
+PLAYER_LIGHT_COLOR = (255, 223, 161)
+PLAYER_DARK_COLOR = (217, 151, 20)
 TIRE_COLOR = (18, 18, 26)
-GLASS_COLOR = (28, 34, 56)     
+GLASS_COLOR = (28, 34, 56)
 HEADLIGHT_COLOR = (240, 236, 226)
-HELMET_COLOR = (30, 32, 48)  
 TEXT_COLOR = (244, 238, 226)
+PROP_COLOR = (255, 223, 161)       # propeller blades
+PROP_BLUR_COLOR = (244, 238, 226, 34)  # faint disc where the props spin
+
+DRONE_SS = 4                 # supersampling factor for the drone sprite (smooth edges)
+DRONE_FRAMES = 6             # propeller animation frames (2-blade props repeat every 180 deg)
+DRONE_FRAME_MS = 33          # time per animation frame
 
 MAX_DT = 0.05                # clamp frame time (s) so hitches don't cause jumps
 RESTART_DELAY_MS = 1200      # auto-restart delay after a crash
@@ -58,10 +73,21 @@ class Game:
         self.args = args
         self.n = args.lanes
         self.lane_w = W / self.n
-        self.car_w = int(self.lane_w * 0.6)
+        # Car size is capped by screen height (not just lane width), so wide lanes
+        # don't produce cars so long that rows no longer fit on screen.
+        # At H=800 the cap is 96 units, the same size as the original 480x800 layout.
+        self.car_w = int(min(self.lane_w * 0.6, H * 0.12))
         self.car_h = int(self.car_w * 1.8)
         self.row_gap = self.car_h * args.gap          # px between rows of cars
-        self.player_y = int(H * 0.85)
+
+        # Player = the real drone, drawn at its physical size on the projected screen.
+        self.m_per_unit = args.screen_size[1] / H
+        self.drone_size = args.drone_size / self.m_per_unit     # logical units
+        # Keep the whole drone on screen (it's bigger than the old motorcycle).
+        self.player_y = int(min(H * 0.85, H - self.drone_size / 2 - 4))
+        if self.drone_size > self.lane_w:
+            print(f"warning: drone ({args.drone_size * 100:.1f} cm) is wider than a lane "
+                  f"({self.lane_w * self.m_per_unit * 100:.1f} cm); use fewer lanes")
         self.show_player = True
         self.fullscreen = args.fullscreen
         self.crashes = 0
@@ -98,7 +124,8 @@ class Game:
             flags |= pygame.FULLSCREEN
             size = (desk_w, desk_h)
         else:
-            h = min(H * self.args.scale, desk_h * 0.9)
+            # Fit both dimensions: a wide game can run off the side of the monitor.
+            h = min(H * self.args.scale, desk_h * 0.9, desk_w * 0.9 * H / W)
             size = (round(W * h / H), round(h))
         try:
             self.screen = pygame.display.set_mode(size, flags, vsync=1)
@@ -113,6 +140,7 @@ class Game:
         self.road_rect = pygame.Rect(round(self.ox), round(self.oy),
                                      round(W * self.k), round(H * self.k))
         self.load_fonts()
+        self.build_drone_sprites()
 
     def load_fonts(self):
         big, small = max(8, round(48 * self.k)), max(8, round(28 * self.k))
@@ -222,7 +250,11 @@ class Game:
     def update(self, dt):
         if not self.alive:
             return
-        self.speed = min(self.args.max_speed, self.args.speed + self.distance * self.args.ramp)
+        if self.args.constant_speed:
+            self.speed = self.args.speed
+        else:
+            self.speed = min(self.args.max_speed,
+                             self.args.speed + self.distance * self.args.ramp)
         step = self.speed * dt
         self.distance += step
         self.since_row += step
@@ -242,7 +274,8 @@ class Game:
         target = self.lane_x(self.lane)
         self.px += (target - self.px) * min(1.0, dt * 10)
 
-        hit = pygame.Rect(0, 0, int(self.car_w * 0.8), int(self.car_h * 0.8))
+        hs = int(self.drone_size * self.args.drone_hitbox)
+        hit = pygame.Rect(0, 0, hs, hs)
         hit.center = (int(self.px), self.player_y)
         if any(hit.colliderect(self.car_rect(c)) for c in self.cars):
             self.alive = False
@@ -322,27 +355,74 @@ class Game:
         pygame.draw.rect(s, TIRE_COLOR, R(x0 + .12 * w, top + .925 * h, .76 * w, .03 * h),
                          border_radius=self.rad(2))
 
-    def draw_player(self):
-        """Top-down motorcycle + rider, in the same footprint as the old rectangle."""
-        s = self.screen
-        pw, ph = self.car_w * 0.5, self.car_h * 0.7
-        x0, y0 = self.px - pw / 2, self.player_y - ph / 2
-        P, R = self.P, self.R
+    def build_drone_sprites(self):
+        """Pre-render the drone at its on-screen pixel size.
 
-        # wheels
-        pygame.draw.rect(s, TIRE_COLOR, R(x0 + .36 * pw, y0, .28 * pw, .26 * ph), border_radius=self.rad(4))
-        pygame.draw.rect(s, TIRE_COLOR, R(x0 + .34 * pw, y0 + .74 * ph, .32 * pw, .26 * ph), border_radius=self.rad(4))
-        # bike body + lighter tank
-        pygame.draw.rect(s, PLAYER_COLOR, R(x0 + .20 * pw, y0 + .14 * ph, .60 * pw, .72 * ph), border_radius=self.rad(8))
-        pygame.draw.rect(s, PLAYER_LIGHT_COLOR, R(x0 + .32 * pw, y0 + .20 * ph, .36 * pw, .20 * ph), border_radius=self.rad(5))
-        # handlebars
-        pygame.draw.rect(s, TIRE_COLOR, R(x0, y0 + .22 * ph, pw, .06 * ph), border_radius=self.rad(3))
-        # rider: arms, torso, helmet
-        aw = max(2, round(3 * self.k))
-        pygame.draw.line(s, PLAYER_DARK_COLOR, P(x0 + .28 * pw, y0 + .46 * ph), P(x0 + .05 * pw, y0 + .26 * ph), aw)
-        pygame.draw.line(s, PLAYER_DARK_COLOR, P(x0 + .72 * pw, y0 + .46 * ph), P(x0 + .95 * pw, y0 + .26 * ph), aw)
-        pygame.draw.ellipse(s, PLAYER_DARK_COLOR, R(x0 + .18 * pw, y0 + .38 * ph, .64 * pw, .34 * ph))
-        pygame.draw.circle(s, HELMET_COLOR, P(x0 + .5 * pw, y0 + .52 * ph), max(2, .17 * pw * self.k))
+        Drawn DRONE_SS times larger and smooth-scaled down, which antialiases every
+        edge (pygame.draw itself doesn't). One frame per propeller angle.
+        """
+        px = max(8, round(self.drone_size * self.k))
+        big = px * DRONE_SS
+        self.drone_frames = []
+        for i in range(DRONE_FRAMES):
+            surf = pygame.Surface((big, big), pygame.SRCALPHA)
+            self.paint_drone(surf, big, i * 180 / DRONE_FRAMES)
+            self.drone_frames.append(pygame.transform.smoothscale(surf, (px, px)))
+
+    @staticmethod
+    def paint_drone(surf, D, angle):
+        """Paint a top-down quadcopter filling a D x D surface, front facing up."""
+        def circle(color, x, y, rad, width=0):
+            pygame.draw.circle(surf, color, (round(x), round(y)), max(1, round(rad)), round(width))
+
+        c = D / 2
+        r = 0.205 * D                          # prop guard radius
+        off = c - r - 0.005 * D                # rotor center offset from the drone center
+        rotors = [(c + dx * off, c + dy * off, dx * dy) for dy in (-1, 1) for dx in (-1, 1)]
+
+        # translucent prop blur (lets the road show through)
+        for x, y, _ in rotors:
+            circle(PROP_BLUR_COLOR, x, y, r)
+        # arms, with rounded ends
+        aw = 0.06 * D
+        for x, y, _ in rotors:
+            pygame.draw.line(surf, PLAYER_DARK_COLOR, (c, c), (x, y), round(aw))
+            circle(PLAYER_DARK_COLOR, x, y, aw / 2)
+        # two-blade props; neighbouring rotors spin opposite ways like a real quad
+        L, w = 0.84 * r, 0.11 * r
+        blade = [(L, 0), (0.75 * L, w), (0.2 * L, 0.55 * w), (-0.2 * L, 0.55 * w), (-0.75 * L, w),
+                 (-L, 0), (-0.75 * L, -w), (-0.2 * L, -0.55 * w), (0.2 * L, -0.55 * w), (0.75 * L, -w)]
+        for x, y, spin in rotors:
+            v = [pygame.math.Vector2(p).rotate(30 + spin * angle) for p in blade]
+            pygame.draw.polygon(surf, PROP_COLOR, [(x + p.x, y + p.y) for p in v])
+        # prop guards and motor hubs
+        for x, y, _ in rotors:
+            circle(PLAYER_DARK_COLOR, x, y, r, 0.016 * D)
+            circle(TIRE_COLOR, x, y, 0.045 * D)
+            circle(PLAYER_DARK_COLOR, x, y, 0.016 * D)
+
+        # body
+        bw, bh = 0.30 * D, 0.44 * D
+        body = pygame.Rect(0, 0, round(bw), round(bh))
+        body.center = (round(c), round(c))
+        pygame.draw.rect(surf, PLAYER_COLOR, body, border_radius=round(0.1 * D))
+        # lighter top plate and a slim battery
+        plate = pygame.Rect(0, 0, round(0.2 * D), round(0.3 * D))
+        plate.center = (round(c), round(c + 0.04 * D))
+        pygame.draw.rect(surf, PLAYER_LIGHT_COLOR, plate, border_radius=round(0.06 * D))
+        batt = pygame.Rect(0, 0, round(0.1 * D), round(0.18 * D))
+        batt.center = (round(c), round(c + 0.06 * D))
+        pygame.draw.rect(surf, PLAYER_DARK_COLOR, batt, border_radius=round(0.05 * D))
+        # front camera (shows which way is forward)
+        circle(TIRE_COLOR, c, c - 0.155 * D, 0.045 * D)
+        circle(GLASS_COLOR, c, c - 0.155 * D, 0.028 * D)
+        circle(HEADLIGHT_COLOR, c + 0.01 * D, c - 0.165 * D, 0.01 * D)
+
+    def draw_player(self):
+        """Blit the pre-rendered drone sprite, cycling frames to spin the props."""
+        frame = self.drone_frames[(pygame.time.get_ticks() // DRONE_FRAME_MS) % DRONE_FRAMES]
+        x, y = self.P(self.px, self.player_y)
+        self.screen.blit(frame, frame.get_rect(center=(round(x), round(y))))
 
     def draw(self):
         s = self.screen
@@ -394,11 +474,21 @@ class Game:
 
 
 def main():
+    global W
     p = argparse.ArgumentParser(description="Lane Splitter-style game for drone demos")
     p.add_argument("--lanes", type=int, default=3)
     p.add_argument("--speed", type=float, default=250, help="start speed in px/s (keep slow at first)")
     p.add_argument("--max-speed", type=float, default=700)
     p.add_argument("--ramp", type=float, default=0.02, help="px/s of extra speed per px travelled")
+    p.add_argument("--constant-speed", action="store_true",
+                   help="keep speed fixed at --speed for the whole run (ignores --ramp/--max-speed)")
+    p.add_argument("--screen-size", type=float, nargs=2, default=[1.8, 1.0],
+                   metavar=("WIDTH_M", "HEIGHT_M"),
+                   help="physical projector screen size; the game uses the same aspect ratio")
+    p.add_argument("--drone-size", type=float, default=0.272,
+                   help="real drone footprint in meters (drawn at this size on the screen)")
+    p.add_argument("--drone-hitbox", type=float, default=0.8,
+                   help="fraction of the drone footprint that counts for collisions")
     p.add_argument("--density", type=float, default=0.8, help="chance each non-safe lane gets a car per row")
     p.add_argument("--gap", type=float, default=3.0, help="row spacing in car-lengths")
     p.add_argument("--host", default="127.0.0.1")
@@ -407,10 +497,23 @@ def main():
     p.add_argument("--auto-restart", action="store_true")
     p.add_argument("--reach", type=int, default=2, help="max lanes the safe gap can jump per row")
     p.add_argument("--repeat", type=float, default=0.1, help="chance the safe lane stays the same")
-    p.add_argument("--scale", type=float, default=1.25, help="windowed size multiplier (1.0 = 480x800)")
+    p.add_argument("--scale", type=float, default=1.25, help="windowed size multiplier (1.0 = H is 800 px)")
     p.add_argument("--font", default=os.path.join(ROOT_FILEPATH, "Pomidor.otf"), help="path to the UI font (.otf/.ttf)")
     p.add_argument("--log", help="write per-frame ground truth (next row's occupied/free lanes) to this CSV")
-    Game(p.parse_args()).run()
+    args = p.parse_args()
+
+    screen_w_m, screen_h_m = args.screen_size
+    W = round(H * screen_w_m / screen_h_m)
+
+    # Real-world scale, assuming the projected game exactly fills the screen.
+    m_per_unit = screen_h_m / H
+    speed_note = "constant" if args.constant_speed else f"ramping to {args.max_speed * m_per_unit:.2f} m/s"
+    print(f"game space {W}x{H} units, 1 unit = {m_per_unit * 1000:.2f} mm, "
+          f"lane width {W / args.lanes * m_per_unit:.2f} m, "
+          f"speed {args.speed * m_per_unit:.2f} m/s ({speed_note}), "
+          f"drone {args.drone_size / m_per_unit:.0f} units")
+
+    Game(args).run()
 
 
 if __name__ == "__main__":
